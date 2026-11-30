@@ -124,7 +124,7 @@ describe('OCR confirm errors', () => {
     });
     expect(mapOcrConfirmError({ statusCode: 422, message: VOIDED_PAYMENT_MESSAGE })).toMatchObject({
       key: 'ocr.target.voided',
-      message: 'Este registro ya no se puede usar. Elige otro o descarta la sugerencia.',
+      message: 'Ese pago fue anulado. Elige otro pago para esta sugerencia.',
     });
     expect(mapOcrConfirmError({ statusCode: 422, message: UNCHECKED_PAYMENT_MESSAGE })).toMatchObject({
       key: 'ocr.target.unknown',

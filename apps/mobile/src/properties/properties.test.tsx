@@ -221,7 +221,7 @@ describe('properties and obligations', () => {
     );
     expect(await screen.findByText(copyText('property.forbidden'))).toBeTruthy();
     expect(screen.queryByRole('button', { name: COPY['cta.addObligation'] })).toBeNull();
-    expect(screen.queryByRole('button', { name: 'Anular' })).toBeNull();
+    expect(screen.queryByRole('button', { name: COPY['pay.void.cta'] })).toBeNull();
   });
 
   it('keeps the property form and resends the same body after idempotency_in_progress', async () => {
@@ -486,6 +486,79 @@ describe('properties and obligations', () => {
     );
     expect(obligation.ok && obligation.body.title).toBe('CFE');
     expect(obligation.ok && obligation.body.providerName).toBe('CFE');
+  });
+
+  it('rejects a trimmed name over 200 characters before any request', async () => {
+    const base = {
+      name: 'Casa',
+      propertyType: 'house' as const,
+      occupancyStatus: 'owned' as const,
+      addressLine: '',
+      city: '',
+      state: '',
+    };
+    const accepted = buildPropertyWrite({ ...base, name: `  ${'a'.repeat(200)}  ` });
+    expect(accepted.ok).toBe(true);
+    if (accepted.ok) {
+      expect(accepted.body.name).toBe('a'.repeat(200));
+    }
+    expect(buildPropertyWrite({ ...base, name: `  ${'a'.repeat(201)}  ` })).toEqual({
+      ok: false,
+      key: 'form.text.tooLong',
+      field: 'name',
+      max: 200,
+    });
+    expect(buildPropertyWrite({ ...base, city: 'c'.repeat(121) })).toEqual({
+      ok: false,
+      key: 'form.text.tooLong',
+      field: 'city',
+      max: 120,
+    });
+    expect(buildPropertyWrite({ ...base, state: 's'.repeat(121) })).toEqual({
+      ok: false,
+      key: 'form.text.tooLong',
+      field: 'state',
+      max: 120,
+    });
+    expect(buildPropertyWrite({ ...base, addressLine: 'd'.repeat(301) })).toMatchObject({
+      ok: false,
+      key: 'form.text.tooLong',
+      field: 'addressLine',
+      max: 300,
+    });
+    const now = new Date('2026-10-21T18:00:00.000Z');
+    const obligation = {
+      category: 'electricity' as const,
+      title: 'CFE',
+      providerName: '',
+      recurrence: 'monthly' as const,
+      nextDueDate: '2026-11-02',
+      expectedAmount: '',
+      notes: '',
+    };
+    expect(buildObligationWrite({ ...obligation, providerName: `  ${'p'.repeat(201)}  ` }, now)).toEqual({
+      ok: false,
+      key: 'form.text.tooLong',
+      field: 'providerName',
+      max: 200,
+    });
+    expect(buildObligationWrite({ ...obligation, title: 't'.repeat(301) }, now)).toEqual({
+      ok: false,
+      key: 'form.text.tooLong',
+      field: 'title',
+      max: 300,
+    });
+
+    const server = createContractFakeServer();
+    const typed = `  ${'a'.repeat(201)}  `;
+    renderWithSafeArea(
+      <PropertyFormScreen client={clientFor(server)} onCreated={() => undefined} onCancel={() => undefined} />,
+    );
+    fireEvent.changeText(screen.getByLabelText(COPY['property.name.label']), typed);
+    fireEvent.press(screen.getByRole('button', { name: COPY['property.add.cta'] }));
+    expect(screen.getByText('Máximo 200 caracteres.')).toBeTruthy();
+    expect(screen.getByLabelText(COPY['property.name.label']).props.value).toBe(typed);
+    expect(server.calls('POST', '/v1/properties')).toHaveLength(0);
   });
 
   it('keeps the form on conflict and key reuse, and still holds idempotency_in_progress', async () => {

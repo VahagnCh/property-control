@@ -1,4 +1,5 @@
-import { Pressable, Text } from 'react-native';
+import { Pressable, Text, View } from 'react-native';
+import { COPY } from '../copy/userFacing';
 import {
   mapVoidResponse,
   PaymentSnapshot,
@@ -8,22 +9,24 @@ import {
 
 export function VoidAction({
   role,
+  status = 'recorded',
   onPress,
 }: {
   role: MembershipRole | null;
+  status?: PaymentSnapshot['status'];
   onPress?: () => void;
 }) {
-  if (!showAnular(role)) {
+  if (status === 'voided' || !showAnular(role)) {
     return null;
   }
   return (
     <Pressable
       testID={`anular-${role ?? 'none'}`}
       accessibilityRole="button"
-      accessibilityLabel="Anular"
+      accessibilityLabel={COPY['pay.void.cta']}
       onPress={onPress}
     >
-      <Text>Anular</Text>
+      <Text>{COPY['pay.void.cta']}</Text>
     </Pressable>
   );
 }
@@ -31,13 +34,20 @@ export function VoidAction({
 export function VoidErrorText({
   status,
   payment,
+  code,
 }: {
   status: number;
   payment: PaymentSnapshot;
+  code?: string;
 }) {
-  const result = mapVoidResponse(payment, status);
+  const result = mapVoidResponse(payment, status, code);
   if (!result.message) {
     return null;
   }
-  return <Text testID={result.refresh ? 'void-needs-refresh' : undefined}>{result.message}</Text>;
+  return (
+    <View>
+      <Text testID={result.refresh ? 'void-needs-refresh' : undefined}>{result.message}</Text>
+      {result.cta ? <Text>{result.cta}</Text> : null}
+    </View>
+  );
 }

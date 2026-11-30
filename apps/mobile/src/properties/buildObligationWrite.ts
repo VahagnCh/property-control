@@ -4,6 +4,8 @@ import type { CopyKey } from '../copy/userFacing';
 import { calendarDateInTimeZone, DEFAULT_PROPERTY_TIMEZONE } from '../dates/propertyCalendar';
 import { validateNextDueDate } from '../dates/nextDueDate';
 import { validateTextInput } from '../forms/textInput';
+import { FIELD_LIMITS } from './fieldLimits';
+import { limitedSingleLine, type TextLimitError } from './limitedText';
 
 const NEEDS_SCHEDULE = new Set<ObligationRecurrence>([
   'monthly',
@@ -32,13 +34,13 @@ export function buildObligationWrite(
   draft: ObligationDraft,
   now: Date,
   timeZone: string = DEFAULT_PROPERTY_TIMEZONE,
-): { ok: true; body: ObligationWriteBody } | { ok: false; key: CopyKey } {
+): { ok: true; body: ObligationWriteBody } | { ok: false; key: CopyKey } | TextLimitError {
   if (!draft.category) {
     return { ok: false, key: 'form.text.required' };
   }
-  const title = validateTextInput(draft.title.trim(), 'title');
-  if (!title.ok) {
-    return { ok: false, key: title.key };
+  const title = limitedSingleLine(draft.title, FIELD_LIMITS.obligationTitle, 'title', true);
+  if (!title || !title.ok) {
+    return title ?? { ok: false, key: 'form.text.required' };
   }
   const due = validateNextDueDate(draft.nextDueDate, now, timeZone);
   if (!due.ok) {
@@ -52,13 +54,12 @@ export function buildObligationWrite(
     reminderOffsets: [7, 1],
     isActive: true,
   };
-  const provider = draft.providerName.trim();
-  if (provider) {
-    const checked = validateTextInput(provider, 'title');
-    if (!checked.ok) {
-      return { ok: false, key: checked.key };
-    }
-    body.providerName = checked.value;
+  const provider = limitedSingleLine(draft.providerName, FIELD_LIMITS.providerName, 'providerName', false);
+  if (provider && !provider.ok) {
+    return provider;
+  }
+  if (provider?.ok) {
+    body.providerName = provider.value;
   }
   if (NEEDS_SCHEDULE.has(draft.recurrence)) {
     body.dueDay = Number(due.nextDueDate.slice(8, 10));

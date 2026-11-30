@@ -62,7 +62,17 @@ jest.mock('../session/readSession', () => {
       reads += 1;
       return hasSession;
     },
-    readSessionSnapshot: () => ({ signedIn: hasSession, expired: false, unavailable: false }),
+    readSessionSnapshot: () => ({
+      signedIn: hasSession,
+      expired: false,
+      unavailable: false,
+      hydrated: true,
+      hydrateTimedOut: false,
+    }),
+    beginSessionCheck: () => 1,
+    abandonSessionCheck: () => undefined,
+    sessionCheckGeneration: () => 1,
+    isCurrentSessionCheck: () => true,
     subscribeSession: (listener: () => void) => {
       listeners.add(listener);
       return () => {

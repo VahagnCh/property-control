@@ -1,7 +1,8 @@
 import type { OccupancyStatus, PropertyType, PropertyWriteBody } from '../api/contract';
 import type { CopyKey } from '../copy/userFacing';
 import { DEFAULT_PROPERTY_TIMEZONE } from '../dates/propertyCalendar';
-import { validateTextInput } from '../forms/textInput';
+import { FIELD_LIMITS } from './fieldLimits';
+import { limitedSingleLine, type TextLimitError } from './limitedText';
 
 export type PropertyDraft = {
   name: string;
@@ -12,24 +13,15 @@ export type PropertyDraft = {
   state: string;
 };
 
-function optionalText(value: string): { ok: true; value: string } | { ok: false; key: CopyKey } | null {
-  const trimmed = value.trim();
-  if (!trimmed) {
-    return null;
-  }
-  const checked = validateTextInput(trimmed, 'title');
-  if (!checked.ok) {
-    return { ok: false, key: checked.key };
-  }
-  return { ok: true, value: checked.value };
-}
+export type PropertyWriteResult =
+  | { ok: true; body: PropertyWriteBody }
+  | { ok: false; key: CopyKey }
+  | TextLimitError;
 
-export function buildPropertyWrite(
-  draft: PropertyDraft,
-): { ok: true; body: PropertyWriteBody } | { ok: false; key: CopyKey } {
-  const name = validateTextInput(draft.name.trim(), 'title');
-  if (!name.ok) {
-    return { ok: false, key: name.key };
+export function buildPropertyWrite(draft: PropertyDraft): PropertyWriteResult {
+  const name = limitedSingleLine(draft.name, FIELD_LIMITS.propertyName, 'name', true);
+  if (!name || !name.ok) {
+    return name ?? { ok: false, key: 'form.text.required' };
   }
   const body: PropertyWriteBody = {
     name: name.value,
@@ -40,15 +32,15 @@ export function buildPropertyWrite(
   if (draft.occupancyStatus) {
     body.occupancyStatus = draft.occupancyStatus;
   }
-  const addressLine = optionalText(draft.addressLine);
+  const addressLine = limitedSingleLine(draft.addressLine, FIELD_LIMITS.addressLine, 'addressLine', false);
   if (addressLine && !addressLine.ok) {
     return addressLine;
   }
-  const city = optionalText(draft.city);
+  const city = limitedSingleLine(draft.city, FIELD_LIMITS.city, 'city', false);
   if (city && !city.ok) {
     return city;
   }
-  const state = optionalText(draft.state);
+  const state = limitedSingleLine(draft.state, FIELD_LIMITS.state, 'state', false);
   if (state && !state.ok) {
     return state;
   }

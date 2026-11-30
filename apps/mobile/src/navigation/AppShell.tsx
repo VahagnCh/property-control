@@ -7,7 +7,7 @@ import { COPY } from '../copy/userFacing';
 import { LaunchHealth } from '../health/HealthBanner';
 import { EmailSignInScreen } from '../screens/EmailSignInScreen';
 import { hydrateSession } from '../session/loadSession';
-import { markHydrateTimedOut } from '../session/readSession';
+import { abandonSessionCheck, beginSessionCheck } from '../session/readSession';
 import type { MembershipRole } from '../payments/voidPayment';
 import { SessionUnavailable } from '../session/SessionUnavailable';
 import { useHasSession, useSessionSnapshot } from '../session/useHasSession';
@@ -40,15 +40,19 @@ function holdFromUrl(url: string): Held | null {
  */
 export const HYDRATE_TIMEOUT_MS = 15_000;
 
+function hydrateWithGeneration(generation: number): Promise<void> {
+  return hydrateSession(undefined, undefined, generation);
+}
+
 export function AppShell({
   apiClient,
   role = null,
-  hydrate = hydrateSession,
+  hydrate = hydrateWithGeneration,
   hydrateTimeoutMs = HYDRATE_TIMEOUT_MS,
 }: {
   apiClient?: ApiClient | null;
   role?: MembershipRole | null;
-  hydrate?: () => Promise<void>;
+  hydrate?: (generation: number) => Promise<void>;
   hydrateTimeoutMs?: number;
 } = {}) {
   const hasSession = useHasSession();
@@ -59,12 +63,13 @@ export function AppShell({
 
   useEffect(() => {
     let settled = false;
+    const generation = beginSessionCheck();
     const timer = setTimeout(() => {
       if (!settled) {
-        markHydrateTimedOut();
+        abandonSessionCheck(generation);
       }
     }, hydrateTimeoutMs);
-    void hydrate()
+    void hydrate(generation)
       .catch(() => undefined)
       .finally(() => {
         settled = true;
@@ -146,7 +151,7 @@ export function AppShell({
           accessibilityRole="button"
           accessibilityLabel={COPY['common.retry']}
           onPress={() => {
-            void hydrate();
+            void hydrate(beginSessionCheck());
           }}
         >
           <Text>{COPY['common.retry']}</Text>

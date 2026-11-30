@@ -19,7 +19,7 @@ describe('payment write errors', () => {
     expect(notice?.message).toBe(COPY['pay.void.noEdit']);
     expect(screen.getByText(COPY['pay.void.noEdit'])).toBeTruthy();
     expect(screen.queryByRole('button', { name: COPY['pay.edit'] })).toBeNull();
-    expect(screen.queryByRole('button', { name: 'Anular' })).toBeNull();
+    expect(screen.queryByRole('button', { name: COPY['pay.void.cta'] })).toBeNull();
     expect(onView).not.toHaveBeenCalled();
     fireEvent.press(screen.getByRole('button', { name: COPY['pay.void.noEdit.cta'] }));
     expect(onView).toHaveBeenCalledTimes(1);
@@ -35,7 +35,7 @@ describe('payment write errors', () => {
     expect(screen.getByText(COPY['pay.void.alreadyVoided'])).toBeTruthy();
     expect(screen.getByTestId('receipt-status').props.children).toBe('Anulado');
     expect(screen.queryByRole('button', { name: COPY['pay.edit'] })).toBeNull();
-    expect(screen.queryByRole('button', { name: 'Anular' })).toBeNull();
+    expect(screen.queryByRole('button', { name: COPY['pay.void.cta'] })).toBeNull();
     expect(onView).toHaveBeenCalledTimes(1);
     expect(copyText('pay.void.alreadyVoided', 'en')).toBe('This payment was already voided.');
   });

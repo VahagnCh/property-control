@@ -244,6 +244,18 @@ export class ApiClient {
     return this.request<unknown>('GET', '/v1/properties').then(readPropertyList);
   }
 
+  listMemberships(propertyId: string): Promise<{ items: unknown[] }> {
+    return this.request<unknown>(
+      'GET',
+      `/v1/properties/${encodeURIComponent(propertyId)}/memberships`,
+    ).then((body) => {
+      if (!body || typeof body !== 'object' || !Array.isArray((body as { items?: unknown }).items)) {
+        return { items: [] };
+      }
+      return { items: (body as { items: unknown[] }).items };
+    });
+  }
+
   createProperty(body: PropertyWriteBody): Promise<PropertyResponse> {
     return this.request<unknown>('POST', '/v1/properties', { body }).then(readProperty);
   }

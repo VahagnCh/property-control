@@ -1,5 +1,5 @@
 import { Pressable, StyleSheet, Text, TextInput, View } from 'react-native';
-import { copyText, type CopyKey } from '../copy/userFacing';
+import { copyText, fillCopy, type CopyKey } from '../copy/userFacing';
 import { nextDueDateRangeMessage } from '../dates/nextDueDate';
 import { BRAND_TEAL } from '../theme/brand';
 
@@ -17,6 +17,10 @@ export function FormNotice({ copyKey }: { copyKey: CopyKey | null }) {
   );
 }
 
+export function fieldTooLong(max: number): string {
+  return fillCopy(copyText('form.text.tooLong'), { max: String(max) });
+}
+
 export function LabeledInput({
   label,
   value,
@@ -24,6 +28,7 @@ export function LabeledInput({
   testID,
   multiline = false,
   maxLength,
+  error = null,
 }: {
   label: string;
   value: string;
@@ -31,6 +36,7 @@ export function LabeledInput({
   testID: string;
   multiline?: boolean;
   maxLength?: number;
+  error?: string | null;
 }) {
   return (
     <View style={styles.field}>
@@ -44,6 +50,11 @@ export function LabeledInput({
         maxLength={maxLength}
         style={[styles.input, multiline ? styles.notes : null]}
       />
+      {error ? (
+        <Text accessibilityRole="alert" testID={`${testID}-error`}>
+          {error}
+        </Text>
+      ) : null}
     </View>
   );
 }

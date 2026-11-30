@@ -5,7 +5,8 @@ import { ApiClientError } from '../api/errors';
 import type { PropertyWriteBody } from '../api/contract';
 import { COPY, copyText, type CopyKey } from '../copy/userFacing';
 import { buildPropertyWrite, type PropertyDraft } from './buildPropertyWrite';
-import { ChoiceRow, FormNotice, LabeledInput, PrimaryButton } from './fields';
+import { isTextLimitError } from './limitedText';
+import { ChoiceRow, fieldTooLong, FormNotice, LabeledInput, PrimaryButton } from './fields';
 import { isHeldWrite, sameWriteBody } from './heldWrite';
 import { FIELD_LIMITS } from './fieldLimits';
 import { OCCUPANCY_OPTIONS, PROPERTY_TYPE_OPTIONS, optionLabel } from './labels';
@@ -34,6 +35,9 @@ export function PropertyFormScreen({
 }) {
   const [draft, setDraft] = useState<PropertyDraft>(INITIAL);
   const [notice, setNotice] = useState<CopyKey | null>(null);
+  const [limit, setLimit] = useState<{ field: 'name' | 'addressLine' | 'city' | 'state'; max: number } | null>(
+    null,
+  );
   const [busy, setBusy] = useState(false);
   const [slow, setSlow] = useState(false);
   const pendingBody = useRef<PropertyWriteBody | null>(null);
@@ -63,9 +67,19 @@ export function PropertyFormScreen({
     }
     const built = buildPropertyWrite(draft);
     if (!built.ok) {
+      if (
+        isTextLimitError(built) &&
+        (built.field === 'name' || built.field === 'addressLine' || built.field === 'city' || built.field === 'state')
+      ) {
+        setNotice(null);
+        setLimit({ field: built.field, max: built.max });
+        return;
+      }
+      setLimit(null);
       setNotice(built.key);
       return;
     }
+    setLimit(null);
     const reuse = mode === 'retry' && pendingBody.current && sameWriteBody(pendingBody.current, built.body);
     const body = reuse && pendingBody.current ? pendingBody.current : built.body;
     pendingBody.current = body;
@@ -108,6 +122,7 @@ export function PropertyFormScreen({
         testID="property-name-input"
         value={draft.name}
         maxLength={FIELD_LIMITS.propertyName}
+        error={limit?.field === 'name' ? fieldTooLong(limit.max) : null}
         onChangeText={(name) => patch({ name })}
       />
       <ChoiceRow
@@ -121,6 +136,7 @@ export function PropertyFormScreen({
         testID="property-address-input"
         value={draft.addressLine}
         maxLength={FIELD_LIMITS.addressLine}
+        error={limit?.field === 'addressLine' ? fieldTooLong(limit.max) : null}
         onChangeText={(addressLine) => patch({ addressLine })}
       />
       <LabeledInput
@@ -128,6 +144,7 @@ export function PropertyFormScreen({
         testID="property-city-input"
         value={draft.city}
         maxLength={FIELD_LIMITS.city}
+        error={limit?.field === 'city' ? fieldTooLong(limit.max) : null}
         onChangeText={(city) => patch({ city })}
       />
       <LabeledInput
@@ -135,6 +152,7 @@ export function PropertyFormScreen({
         testID="property-state-input"
         value={draft.state}
         maxLength={FIELD_LIMITS.state}
+        error={limit?.field === 'state' ? fieldTooLong(limit.max) : null}
         onChangeText={(state) => patch({ state })}
       />
       <ChoiceRow

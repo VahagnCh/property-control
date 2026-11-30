@@ -24,6 +24,34 @@ const INITIAL: SessionSnapshot = {
 
 let snapshot: SessionSnapshot = { ...INITIAL };
 const listeners = new Set<() => void>();
+/** A late store read applies only when it still owns this generation. */
+let checkGeneration = 0;
+
+export function beginSessionCheck(): number {
+  checkGeneration += 1;
+  return checkGeneration;
+}
+
+export function sessionCheckGeneration(): number {
+  return checkGeneration;
+}
+
+export function isCurrentSessionCheck(generation: number): boolean {
+  return generation === checkGeneration;
+}
+
+function advanceSessionCheck(): void {
+  checkGeneration += 1;
+}
+
+/** The timed-out read is stale. A newer sign-in, sign-out, or check is left alone. */
+export function abandonSessionCheck(generation: number): void {
+  if (generation !== checkGeneration) {
+    return;
+  }
+  checkGeneration += 1;
+  markHydrateTimedOut();
+}
 
 export function readSession(): boolean {
   return snapshot.signedIn;
@@ -41,16 +69,19 @@ export function subscribeSession(listener: () => void): () => void {
 }
 
 export function setSessionSignedIn(): void {
+  advanceSessionCheck();
   publish({ signedIn: true, expired: false, unavailable: false, hydrated: true, hydrateTimedOut: false });
 }
 
 /** A refresh rejection cleared the store. This is the sign-in screen. */
 export function setSessionExpired(): void {
+  advanceSessionCheck();
   publish({ signedIn: false, expired: true, unavailable: false, hydrated: true, hydrateTimedOut: false });
 }
 
 /** A deliberate logout cleared the store. */
 export function setSessionSignedOut(): void {
+  advanceSessionCheck();
   publish({ signedIn: false, expired: false, unavailable: false, hydrated: true, hydrateTimedOut: false });
 }
 

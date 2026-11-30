@@ -1,5 +1,7 @@
 import { screen } from '@testing-library/react-native';
 import { View } from 'react-native';
+import { COPY } from '../copy/userFacing';
+import { PaymentWriteNoticeView } from './PaymentWriteNotice';
 import { VoidAction, VoidErrorText } from './VoidAction';
 import { renderWithSafeArea } from '../test/renderTabs';
 import {
@@ -45,7 +47,21 @@ describe('void permissions', () => {
     expect(screen.queryByTestId('anular-none')).toBeNull();
     expect(screen.getByTestId('anular-owner')).toBeTruthy();
     expect(screen.getByTestId('anular-member')).toBeTruthy();
-    expect(screen.getAllByRole('button', { name: 'Anular' })).toHaveLength(2);
+    expect(screen.getAllByRole('button', { name: COPY['pay.void.cta'] })).toHaveLength(2);
+  });
+
+  it('hides Editar and Anular pago when the payment is voided', () => {
+    renderWithSafeArea(
+      <View>
+        <VoidAction role="owner" status="voided" />
+        <VoidAction role="member" status="voided" />
+        <PaymentWriteNoticeView notice={null} status="voided" />
+      </View>,
+    );
+    expect(screen.queryByRole('button', { name: COPY['pay.void.cta'] })).toBeNull();
+    expect(screen.queryByRole('button', { name: COPY['pay.edit'] })).toBeNull();
+    expect(screen.queryByText(COPY['pay.edit'])).toBeNull();
+    expect(screen.queryByText(COPY['pay.void.cta'])).toBeNull();
   });
 
   it('shows the viewer 403 message and leaves the payment unchanged', () => {
@@ -105,7 +121,7 @@ describe('void permissions', () => {
 
   it('AC-PAY-21: a second void shows the already-voided copy and asks for a refresh', () => {
     const frozen = Object.freeze({ ...recorded });
-    const result = mapVoidResponse(frozen, 409);
+    const result = mapVoidResponse(frozen, 409, 'already_voided');
     expect(result.message).toBe('Este pago ya estaba anulado.');
     expect(result.message).toBe(VOID_ALREADY_VOIDED_MESSAGE);
     expect(result.refresh).toBe(true);
@@ -121,13 +137,25 @@ describe('void permissions', () => {
       voidedAt: '2026-10-21T06:00:00.000Z',
       voidReason: 'duplicado',
     });
-    const again = mapVoidResponse(alreadyVoided, 409);
+    const again = mapVoidResponse(alreadyVoided, 409, 'already_voided');
     expect(again.payment).toBe(alreadyVoided);
     expect(again.refresh).toBe(true);
     expect(again.payment.status).toBe('voided');
 
-    renderWithSafeArea(<VoidErrorText status={409} payment={frozen} />);
+    renderWithSafeArea(<VoidErrorText status={409} code="already_voided" payment={frozen} />);
     expect(screen.getByText('Este pago ya estaba anulado.')).toBeTruthy();
     expect(screen.getByTestId('void-needs-refresh')).toBeTruthy();
+  });
+
+  it('maps payment_voided to the no-edit copy and Ver pago', () => {
+    const frozen = Object.freeze({ ...recorded });
+    const result = mapVoidResponse(frozen, 409, 'payment_voided');
+    expect(result.message).toBe(COPY['pay.void.noEdit']);
+    expect(result.cta).toBe(COPY['pay.void.noEdit.cta']);
+    expect(result.refresh).toBe(false);
+    expect(result.payment).toBe(frozen);
+    renderWithSafeArea(<VoidErrorText status={409} code="payment_voided" payment={frozen} />);
+    expect(screen.getByText(COPY['pay.void.noEdit'])).toBeTruthy();
+    expect(screen.getByText(COPY['pay.void.noEdit.cta'])).toBeTruthy();
   });
 });

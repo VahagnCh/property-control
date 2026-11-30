@@ -5,7 +5,8 @@ import { ApiClientError } from '../api/errors';
 import type { ObligationCategory, ObligationWriteBody } from '../api/contract';
 import { COPY, copyText, type CopyKey } from '../copy/userFacing';
 import { buildObligationWrite, suggestedNextDueDate, type ObligationDraft } from './buildObligationWrite';
-import { ChoiceRow, FormNotice, LabeledInput, PrimaryButton } from './fields';
+import { isTextLimitError } from './limitedText';
+import { ChoiceRow, fieldTooLong, FormNotice, LabeledInput, PrimaryButton } from './fields';
 import { isHeldWrite, sameWriteBody } from './heldWrite';
 import { formatEsMxDate } from '../dates/nextDueDate';
 import { FIELD_LIMITS } from './fieldLimits';
@@ -44,6 +45,7 @@ export function ObligationFormScreen({
 }) {
   const [draft, setDraft] = useState(() => initialDraft(now(), timeZone));
   const [notice, setNotice] = useState<CopyKey | null>(null);
+  const [limit, setLimit] = useState<{ field: 'title' | 'providerName'; max: number } | null>(null);
   const [busy, setBusy] = useState(false);
   const [slow, setSlow] = useState(false);
   const pendingBody = useRef<ObligationWriteBody | null>(null);
@@ -73,9 +75,16 @@ export function ObligationFormScreen({
     }
     const built = buildObligationWrite(draft, now(), timeZone);
     if (!built.ok) {
+      if (isTextLimitError(built) && (built.field === 'title' || built.field === 'providerName')) {
+        setNotice(null);
+        setLimit({ field: built.field, max: built.max });
+        return;
+      }
+      setLimit(null);
       setNotice(built.key);
       return;
     }
+    setLimit(null);
     const reuse = mode === 'retry' && pendingBody.current && sameWriteBody(pendingBody.current, built.body);
     const body = reuse && pendingBody.current ? pendingBody.current : built.body;
     pendingBody.current = body;
@@ -127,6 +136,7 @@ export function ObligationFormScreen({
         testID="obligation-title-input"
         value={draft.title}
         maxLength={FIELD_LIMITS.obligationTitle}
+        error={limit?.field === 'title' ? fieldTooLong(limit.max) : null}
         onChangeText={(title) => patch({ title })}
       />
       <LabeledInput
@@ -134,6 +144,7 @@ export function ObligationFormScreen({
         testID="obligation-provider-input"
         value={draft.providerName}
         maxLength={FIELD_LIMITS.providerName}
+        error={limit?.field === 'providerName' ? fieldTooLong(limit.max) : null}
         onChangeText={(providerName) => patch({ providerName })}
       />
       <ChoiceRow
