@@ -1,18 +1,38 @@
 import { fetch as expoFetch } from 'expo/fetch';
+import { normalizeAuthEmail } from '../auth/emailAddress';
 import type { AuthTokens, TokenStore } from '../auth/tokenStore';
 import { TokenStoreUnavailableError } from '../auth/tokenStore';
 import { CONNECTING_LABEL } from '../copy/userFacing';
 import { createIdempotencyKey } from '../outbox/idempotency';
 import {
+  readSession,
+  setSessionExpired,
+  setSessionSignedIn,
+  setSessionSignedOut,
+  setSessionUnavailable,
+  subscribeSession,
+} from '../session/readSession';
+import {
+  AUTH_ACCESS_EXPIRES_IN,
+  AUTH_CODE_PATH,
+  AUTH_LOGOUT_PATH,
+  AUTH_RESEND_COOLDOWN_SECONDS,
+  AUTH_SESSION_PATH,
+  AUTH_VERIFY_PATH,
   HEALTH_PATH,
   IDEMPOTENCY_KEY,
   REFRESH_PATH,
   isWriteMethod,
   type HttpMethod,
+  type ObligationListResponse,
+  type ObligationResponse,
+  type ObligationWriteBody,
   type PaymentCreateBody,
   type PaymentCreateResponse,
   type PaymentWire,
+  type PropertyListResponse,
   type PropertyResponse,
+  type PropertyWriteBody,
   type RefreshResponseBody,
 } from './contract';
 import { readApiBaseUrl, type ApiRuntime } from './config';
@@ -23,11 +43,13 @@ import {
   SessionExpiredError,
   copyKeyForApiError,
   readErrorCode,
+  releasesIdempotencyKey,
 } from './errors';
 import { assertCalendarDate, assertDecimalMoney, canonicalPesoAmount, paidAtOnPropertyCalendar } from './money';
 
-/** Every request, including health and refresh, aborts at 15 seconds. */
+/** Ordinary requests abort at 15 seconds. The pre-write health check waits 90 seconds. */
 export const REQUEST_TIMEOUT_MS = 15_000;
+export const HEALTH_TIMEOUT_MS = 90_000;
 
 const REFRESH_END_CODES = new Set([
   'auth.refresh_invalid',
@@ -50,6 +72,12 @@ export const HEALTH_STALE_MS = 10 * 60 * 1000;
 
 type PendingWrite = {
   key: string;
+  /**
+   * Exact JSON of the first send. A later tap sends these bytes, so paidAt
+   * stays the original calendar string. This map is memory only: pending
+   * keys are lost if the app is killed, and the next launch mints a new key.
+   */
+  bodyText: string | null;
 };
 
 export type ConnectionSnapshot = {
@@ -75,11 +103,13 @@ type SendInput = {
   body?: unknown;
   auth: boolean;
   idempotencyKey: string | null;
+  timeoutMs?: number;
 };
 
 type WireResponse = {
   status: number;
   body: unknown;
+  retryAfterSeconds: number | null;
 };
 
 const IDLE_CONNECTION: ConnectionSnapshot = {
@@ -101,6 +131,7 @@ export class ApiClient {
   private healthInFlight: Promise<void> | null = null;
   private connectionSnapshot: ConnectionSnapshot = IDLE_CONNECTION;
   private readonly pendingWrites = new Map<string, PendingWrite>();
+  private lastRetryAfterSeconds: number | null = null;
   private readonly sessionListeners = new Set<(event: ApiClientEvent) => void>();
   private readonly connectionListeners = new Set<(snapshot: ConnectionSnapshot) => void>();
 
@@ -110,6 +141,16 @@ export class ApiClient {
     this.fetchImpl = options.fetchImpl ?? expoFetch;
     this.now = options.now ?? (() => Date.now());
     this.randomUUID = options.randomUUID ?? createIdempotencyKey;
+  }
+
+  /** Clears signed-out after a later sign-in. The caller unsubscribes on unmount. */
+  watchSession(): () => void {
+    return subscribeSession(() => {
+      if (readSession()) {
+        this.signedOut = false;
+        this.signInEmitted = false;
+      }
+    });
   }
 
   connection(): ConnectionSnapshot {
@@ -135,46 +176,56 @@ export class ApiClient {
     path: string,
     options?: { body?: unknown },
   ): Promise<T> {
-    if (this.signedOut) {
+    const anonymous = isAnonymousPath(path);
+    if (this.signedOut && !anonymous) {
       throw new SessionExpiredError();
     }
     const write = isWriteMethod(method) && path !== REFRESH_PATH;
+    const idempotent = write && path !== AUTH_VERIFY_PATH && path !== AUTH_LOGOUT_PATH;
     assertDecimalMoney(options?.body);
-    const idempotencyKey = write ? this.keyForWrite(method, path, options?.body) : null;
+    const idempotencyKey = idempotent ? this.keyForWrite(method, path, options?.body) : null;
     const transport = write ? this.send.bind(this) : this.sendRead.bind(this);
     try {
       if (write) {
         await this.ensureFresh();
       }
-      if (this.signedOut) {
+      if (this.signedOut && !anonymous) {
         throw new SessionExpiredError();
       }
       const sent = {
         method,
         path,
         body: options?.body,
-        auth: path !== HEALTH_PATH,
+        auth: !anonymous,
         idempotencyKey,
       };
       const first = await transport(sent);
-      if (first.status !== 401 || path === HEALTH_PATH) {
-        if (write) {
+      if (first.status !== 401 || !this.shouldRefresh(path, first)) {
+        if (idempotent) {
           this.noteWriteResponse(method, path, options?.body, first);
         }
-        return this.finish<T>(first);
+        return this.finish<T>(first, path);
       }
       await this.refresh();
       const second = await transport(sent);
-      if (write) {
+      if (idempotent) {
         this.noteWriteResponse(method, path, options?.body, second);
       }
-      return this.finish<T>(second);
+      return this.finish<T>(second, path);
     } catch (error) {
       if (error instanceof TokenStoreUnavailableError) {
+        setSessionUnavailable();
         throw new ConnectingFailedError(write ? idempotencyKey : null);
       }
       if (!write) {
         throw error;
+      }
+      if (isUnreachable(error) && (path === AUTH_CODE_PATH || path === AUTH_VERIFY_PATH)) {
+        const code = error instanceof ApiClientError && error.code === 'timeout' ? 'timeout' : 'network';
+        throw new ApiClientError(code, 'auth.network', null);
+      }
+      if (error instanceof ApiClientError && error.status != null && error.status >= 500) {
+        throw new ConnectingFailedError(idempotencyKey);
       }
       if (error instanceof ConnectingFailedError || isUnreachable(error)) {
         throw new ConnectingFailedError(idempotencyKey);
@@ -184,14 +235,68 @@ export class ApiClient {
   }
 
   getProperty(propertyId: string): Promise<PropertyResponse> {
-    return this.request<PropertyResponse>('GET', `/v1/properties/${encodeURIComponent(propertyId)}`);
+    return this.request<PropertyResponse>('GET', `/v1/properties/${encodeURIComponent(propertyId)}`).then(
+      readProperty,
+    );
+  }
+
+  listProperties(): Promise<PropertyListResponse> {
+    return this.request<unknown>('GET', '/v1/properties').then(readPropertyList);
+  }
+
+  listMemberships(propertyId: string): Promise<{ items: unknown[] }> {
+    return this.request<unknown>(
+      'GET',
+      `/v1/properties/${encodeURIComponent(propertyId)}/memberships`,
+    ).then((body) => {
+      if (!body || typeof body !== 'object' || !Array.isArray((body as { items?: unknown }).items)) {
+        return { items: [] };
+      }
+      return { items: (body as { items: unknown[] }).items };
+    });
+  }
+
+  createProperty(body: PropertyWriteBody): Promise<PropertyResponse> {
+    return this.request<unknown>('POST', '/v1/properties', { body }).then(readProperty);
+  }
+
+  listObligations(propertyId: string): Promise<ObligationListResponse> {
+    return this.request<unknown>(
+      'GET',
+      `/v1/properties/${encodeURIComponent(propertyId)}/obligations`,
+    ).then(readObligationList);
+  }
+
+  createObligation(propertyId: string, body: ObligationWriteBody): Promise<ObligationResponse> {
+    return this.request<unknown>('POST', `/v1/properties/${encodeURIComponent(propertyId)}/obligations`, {
+      body,
+    }).then(readObligation);
+  }
+
+  /**
+   * One health read. A network error or timeout is retried once, like any GET.
+   * The launch watch calls this again until it succeeds or 90 seconds pass.
+   */
+  async checkHealth(): Promise<'ok' | 'down'> {
+    try {
+      const response = await this.sendRead({
+        method: 'GET',
+        path: HEALTH_PATH,
+        auth: false,
+        idempotencyKey: null,
+      });
+      return isHealthOk(response) ? 'ok' : 'down';
+    } catch {
+      return 'down';
+    }
   }
 
   /**
    * `paidAt` as a Date is the property-zone calendar date, including 23:59
    * and 00:01 in America/Mexico_City. A string is sent as that calendar date.
-   * The idempotency key stays with this path and canonical body after a
-   * timeout, a network error, or a 5xx. A 2xx or a 4xx releases it.
+   * The idempotency key stays with this path and the original JSON bytes after
+   * a timeout, a network error, a 5xx, or 409 idempotency_in_progress.
+   * A definite 2xx or 4xx releases it. Pending keys are lost if the app is killed.
    */
   async createPayment(
     propertyId: string,
@@ -240,6 +345,82 @@ export class ApiClient {
     return readPaymentResponse(response);
   }
 
+  /**
+   * `POST /v1/auth/code` is a write. Reintentar reuses the pending key and body.
+   * A changed email is a different fingerprint, so it mints a new key.
+   * Reenviar código is a new request: it drops any held key for that email
+   * first. A 202 or a 4xx already drops the key, so the next send mints one.
+   * A timeout, a network error, or a 5xx keeps the key. There is no auto-retry.
+   */
+  async requestCode(
+    email: string,
+    mode: 'send' | 'retry' | 'resend' = 'send',
+  ): Promise<{ accepted: true; resendAfterSeconds: number }> {
+    const body = { email: normalizeAuthEmail(email) };
+    if (mode === 'resend') {
+      this.pendingWrites.delete(writeFingerprint('POST', AUTH_CODE_PATH, body));
+    }
+    await this.request('POST', AUTH_CODE_PATH, { body });
+    const header = this.lastRetryAfterSeconds;
+    return {
+      accepted: true,
+      resendAfterSeconds: header == null ? AUTH_RESEND_COOLDOWN_SECONDS : header,
+    };
+  }
+
+  /**
+   * A 401 `auth.code_invalid` does not refresh and does not clear the store.
+   * Tokens are saved as one SecureStore item only after the documented 200.
+   */
+  async verifyCode(email: string, code: string): Promise<{ expiresIn: 900 }> {
+    const body = await this.request<unknown>('POST', AUTH_VERIFY_PATH, {
+      body: { email: normalizeAuthEmail(email), code },
+    });
+    const session = readVerifiedSession(body);
+    try {
+      await this.tokenStore.save({ accessToken: session.accessToken, refreshToken: session.refreshToken });
+    } catch {
+      setSessionUnavailable();
+      throw new ConnectingFailedError(null);
+    }
+    this.signedOut = false;
+    this.signInEmitted = false;
+    setSessionSignedIn();
+    return { expiresIn: AUTH_ACCESS_EXPIRES_IN };
+  }
+
+  /** Best-effort server logout. The local item is removed only when clear succeeds. */
+  async logout(): Promise<void> {
+    try {
+      await this.send({
+        method: 'POST',
+        path: AUTH_LOGOUT_PATH,
+        auth: true,
+        idempotencyKey: null,
+      });
+    } catch (error) {
+      if (error instanceof TokenStoreUnavailableError) {
+        setSessionUnavailable();
+        throw new ConnectingFailedError(null);
+      }
+    }
+    try {
+      await this.tokenStore.clear();
+    } catch {
+      setSessionUnavailable();
+      throw new ConnectingFailedError(null);
+    }
+    this.pendingWrites.clear();
+    this.signedOut = true;
+    this.signInEmitted = true;
+    setSessionSignedOut();
+  }
+
+  async readServerSession(): Promise<{ sub: string; sid: string }> {
+    const body = await this.request<unknown>('GET', AUTH_SESSION_PATH);
+    return readAuthSessionBody(body);
+  }
+
   private async ensureFresh(): Promise<void> {
     if (!this.needsHealth()) {
       return;
@@ -262,17 +443,14 @@ export class ApiClient {
   private async healthOnce(): Promise<void> {
     this.publish({ phase: 'connecting', label: CONNECTING_LABEL, copyKey: null });
     try {
-      const response = await this.sendRead({
+      const response = await this.send({
         method: 'GET',
         path: HEALTH_PATH,
         auth: false,
         idempotencyKey: null,
+        timeoutMs: HEALTH_TIMEOUT_MS,
       });
-      const ok =
-        response.status === 200 &&
-        !!response.body &&
-        typeof response.body === 'object' &&
-        (response.body as { status?: unknown }).status === 'ok';
+      const ok = isHealthOk(response);
       if (!ok) {
         this.publish({ phase: 'failed', label: null, copyKey: 'common.connecting.failed' });
         throw new ConnectingFailedError(null);
@@ -290,8 +468,10 @@ export class ApiClient {
   /**
    * One refresh for every caller that arrives while it is in flight.
    * A network error is retried once with the same refresh token.
-   * Only 400 and 401 clear the session. A 5xx, including auth.unavailable,
-   * leaves the tokens in place.
+   * Only a 401, or a 400 with one of the four refresh codes
+   * (auth.refresh_invalid, auth.refresh_reused, token_invalid, token_expired),
+   * ends the session. A 5xx, including auth.unavailable, leaves the tokens in place.
+   * A missing refresh token does not end the session; that error shows Reintentar.
    */
   private refresh(): Promise<void> {
     if (this.signedOut) {
@@ -316,8 +496,7 @@ export class ApiClient {
       throw error;
     }
     if (!current) {
-      await this.endSession();
-      throw new SessionExpiredError();
+      throw new ConnectingFailedError(null);
     }
     const refreshToken = current.refreshToken;
     let outcome = await this.postRefresh(refreshToken);
@@ -377,9 +556,18 @@ export class ApiClient {
     }
   }
 
+  private shouldRefresh(path: string, response: WireResponse): boolean {
+    if (isAnonymousPath(path)) {
+      return false;
+    }
+    return readErrorCode(response.body, response.status) !== 'auth.code_invalid';
+  }
+
   private async endSession(): Promise<void> {
+    this.pendingWrites.clear();
     this.signedOut = true;
     await this.tokenStore.clear();
+    setSessionExpired();
     if (this.signInEmitted) {
       return;
     }
@@ -392,9 +580,10 @@ export class ApiClient {
 
   /**
    * EC-11.7. The key is the path plus a canonical body hash.
-   * Timeout, network error, and 5xx keep it: the server does not store a 5xx
-   * under the key, so a later Reintentar is a fresh attempt with the same key.
-   * A definite 2xx or 4xx releases it. Writes are not retried automatically.
+   * Timeout, network error, 5xx, and 409 idempotency_in_progress keep it.
+   * The server does not store those, so Reintentar sends the same key and the
+   * original bytes. A definite 2xx or other 4xx releases it. Writes are not
+   * retried automatically. The map is not persisted: killing the app drops it.
    */
   private keyForWrite(method: HttpMethod, path: string, body: unknown): string {
     const fingerprint = writeFingerprint(method, path, body);
@@ -404,10 +593,30 @@ export class ApiClient {
     }
     const key = this.randomUUID();
     if (!IDEMPOTENCY_KEY.test(key)) {
-      throw new ApiClientError('idempotency_key_invalid', 'common.error', 400);
+      throw new ApiClientError('idempotency_key_invalid', 'err.generic', 400);
     }
-    this.pendingWrites.set(fingerprint, { key });
+    this.pendingWrites.set(fingerprint, { key, bodyText: null });
     return key;
+  }
+
+  /**
+   * First send stores JSON.stringify of that object. A retry with the same
+   * canonical body sends those exact bytes, including the original paidAt.
+   */
+  private encodeBody(input: SendInput): string | undefined {
+    if (input.body === undefined) {
+      return undefined;
+    }
+    const fingerprint = writeFingerprint(input.method, input.path, input.body);
+    const pending = this.pendingWrites.get(fingerprint);
+    if (pending && input.idempotencyKey === pending.key && pending.bodyText !== null) {
+      return pending.bodyText;
+    }
+    const text = JSON.stringify(input.body);
+    if (pending && input.idempotencyKey === pending.key) {
+      pending.bodyText = text;
+    }
+    return text;
   }
 
   private noteWriteResponse(method: HttpMethod, path: string, body: unknown, response: WireResponse): void {
@@ -415,15 +624,13 @@ export class ApiClient {
     if (!this.pendingWrites.has(fingerprint)) {
       return;
     }
-    if (
-      (response.status >= 200 && response.status < 300) ||
-      (response.status >= 400 && response.status < 500)
-    ) {
+    const code = readErrorCode(response.body, response.status);
+    if (releasesIdempotencyKey(response.status, code)) {
       this.pendingWrites.delete(fingerprint);
     }
   }
 
-  private finish<T>(response: WireResponse): T {
+  private finish<T>(response: WireResponse, path: string): T {
     if (response.status >= 200 && response.status < 300) {
       return response.body as T;
     }
@@ -431,7 +638,12 @@ export class ApiClient {
     if (response.status === 409 && code === 'idempotency_key_reused') {
       throw new IdempotencyKeyReusedError();
     }
-    throw new ApiClientError(code, copyKeyForApiError(code, response.status), response.status);
+    throw new ApiClientError(
+      code,
+      copyKeyForApiError(code, response.status, path),
+      response.status,
+      response.retryAfterSeconds,
+    );
   }
 
   /** GETs retry once after a timeout or network error. Writes do not. */
@@ -449,7 +661,8 @@ export class ApiClient {
   private async send(input: SendInput): Promise<WireResponse> {
     const url = resolveUrl(this.baseUrl, input.path);
     const headers: Record<string, string> = { Accept: 'application/json' };
-    if (input.body !== undefined) {
+    const bodyText = this.encodeBody(input);
+    if (bodyText !== undefined) {
       headers['Content-Type'] = 'application/json';
     }
     if (input.idempotencyKey) {
@@ -459,16 +672,16 @@ export class ApiClient {
       const tokens = await this.tokenStore.read();
       if (tokens?.accessToken) {
         if (!mayAttachAuthorization(url, this.baseUrl)) {
-          throw new ApiClientError('invalid_path', 'common.error', null);
+          throw new ApiClientError('invalid_path', 'err.generic', null);
         }
         headers.Authorization = `Bearer ${tokens.accessToken}`;
       }
     }
-    const timeout = startTimeout(REQUEST_TIMEOUT_MS);
+    const timeout = startTimeout(input.timeoutMs ?? REQUEST_TIMEOUT_MS);
     const pending = this.fetchImpl(url, {
       method: input.method,
       headers,
-      body: input.body === undefined ? undefined : JSON.stringify(input.body),
+      body: bodyText,
       signal: timeout.signal,
       redirect: 'manual',
     });
@@ -480,15 +693,17 @@ export class ApiClient {
       }
       this.lastResponseAt = this.now();
       const text = await response.text();
-      return { status: response.status, body: parseJson(text) };
+      const retryAfterSeconds = readRetryAfter(response.headers);
+      this.lastRetryAfterSeconds = retryAfterSeconds;
+      return { status: response.status, body: parseJson(text), retryAfterSeconds };
     } catch (error) {
       if (error instanceof ApiClientError) {
         throw error;
       }
       if (timeout.fired() || isAbortError(error)) {
-        throw new ApiClientError('timeout', 'common.error', null);
+        throw new ApiClientError('timeout', 'err.generic', null);
       }
-      throw new ApiClientError('network', 'common.error', null);
+      throw new ApiClientError('network', 'err.generic', null);
     } finally {
       timeout.cancel();
     }
@@ -508,7 +723,7 @@ export function createApiClient(options: ApiClientOptions): ApiClient {
 
 function resolveUrl(baseUrl: string, path: string): string {
   if (!path.startsWith('/') || path.startsWith('//') || path.includes('://')) {
-    throw new ApiClientError('invalid_path', 'common.error', null);
+    throw new ApiClientError('invalid_path', 'err.generic', null);
   }
   return `${baseUrl}${path}`;
 }
@@ -526,20 +741,74 @@ function parseJson(text: string): unknown {
 
 function readRefreshPair(body: unknown): AuthTokens {
   if (!body || typeof body !== 'object') {
-    throw new ApiClientError('token_invalid', 'common.error', null);
+    throw new ApiClientError('token_invalid', 'err.generic', null);
   }
   const accessToken = (body as RefreshResponseBody).accessToken;
   const refreshToken = (body as RefreshResponseBody).refreshToken;
   if (typeof accessToken !== 'string' || accessToken === '' || typeof refreshToken !== 'string' || refreshToken === '') {
-    throw new ApiClientError('token_invalid', 'common.error', null);
+    throw new ApiClientError('token_invalid', 'err.generic', null);
   }
   return { accessToken, refreshToken };
+}
+
+function isHealthOk(response: { status: number; body: unknown }): boolean {
+  return (
+    response.status === 200 &&
+    !!response.body &&
+    typeof response.body === 'object' &&
+    (response.body as { status?: unknown }).status === 'ok'
+  );
+}
+
+function readProperty(body: unknown): PropertyResponse {
+  if (!body || typeof body !== 'object') {
+    throw new ApiClientError('invalid_json', 'err.generic', null);
+  }
+  const record = body as PropertyResponse;
+  if (typeof record.id !== 'string' || record.id === '' || typeof record.name !== 'string' || record.name === '') {
+    throw new ApiClientError('invalid_json', 'err.generic', null);
+  }
+  if (typeof record.timezone !== 'string' || record.timezone === '') {
+    throw new ApiClientError('invalid_json', 'err.generic', null);
+  }
+  return record;
+}
+
+function readPropertyList(body: unknown): PropertyListResponse {
+  if (!body || typeof body !== 'object' || !Array.isArray((body as { items?: unknown }).items)) {
+    throw new ApiClientError('invalid_json', 'err.generic', null);
+  }
+  return { items: (body as { items: unknown[] }).items.map((item) => readProperty(item)) };
+}
+
+function readObligation(body: unknown): ObligationResponse {
+  if (!body || typeof body !== 'object') {
+    throw new ApiClientError('invalid_json', 'err.generic', null);
+  }
+  const record = body as ObligationResponse;
+  if (typeof record.id !== 'string' || record.id === '' || typeof record.title !== 'string') {
+    throw new ApiClientError('invalid_json', 'err.generic', null);
+  }
+  if (typeof record.category !== 'string') {
+    throw new ApiClientError('invalid_json', 'err.generic', null);
+  }
+  if (record.expectedAmount != null && typeof record.expectedAmount !== 'string') {
+    throw new ApiClientError('amount_invalid', 'err.generic', null);
+  }
+  return record;
+}
+
+function readObligationList(body: unknown): ObligationListResponse {
+  if (!body || typeof body !== 'object' || !Array.isArray((body as { items?: unknown }).items)) {
+    throw new ApiClientError('invalid_json', 'err.generic', null);
+  }
+  return { items: (body as { items: unknown[] }).items.map((item) => readObligation(item)) };
 }
 
 function readPaymentResponse(body: PaymentCreateResponse): PaymentCreateResponse {
   const amount = body?.payment?.amount;
   if (typeof amount !== 'string') {
-    throw new ApiClientError('amount_invalid', 'common.error', null);
+    throw new ApiClientError('amount_invalid', 'err.generic', null);
   }
   const payment: PaymentWire = {
     ...body.payment,
@@ -570,6 +839,57 @@ function responseStaysOnOrigin(responseUrl: string | undefined, baseUrl: string)
 
 function writeFingerprint(method: HttpMethod, path: string, body: unknown): string {
   return canonicalJson({ method, path, body: body ?? null });
+}
+
+function isAnonymousPath(path: string): boolean {
+  return path === HEALTH_PATH || path === AUTH_CODE_PATH || path === AUTH_VERIFY_PATH || path === REFRESH_PATH;
+}
+
+function readRetryAfter(headers: Headers | undefined): number | null {
+  if (!headers || typeof headers.get !== 'function') {
+    return null;
+  }
+  const raw = headers.get('retry-after');
+  if (raw == null) {
+    return null;
+  }
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) {
+    return null;
+  }
+  const seconds = Number(trimmed);
+  if (!Number.isSafeInteger(seconds) || seconds > 86_400) {
+    return null;
+  }
+  return seconds;
+}
+
+function readVerifiedSession(body: unknown): { accessToken: string; refreshToken: string } {
+  if (!body || typeof body !== 'object') {
+    throw new ApiClientError('token_invalid', 'err.generic', null);
+  }
+  const record = body as Record<string, unknown>;
+  if (record.tokenType !== 'Bearer' || record.expiresIn !== AUTH_ACCESS_EXPIRES_IN) {
+    throw new ApiClientError('token_invalid', 'err.generic', null);
+  }
+  if (typeof record.accessToken !== 'string' || record.accessToken === '') {
+    throw new ApiClientError('token_invalid', 'err.generic', null);
+  }
+  if (typeof record.refreshToken !== 'string' || record.refreshToken === '') {
+    throw new ApiClientError('token_invalid', 'err.generic', null);
+  }
+  return { accessToken: record.accessToken, refreshToken: record.refreshToken };
+}
+
+function readAuthSessionBody(body: unknown): { sub: string; sid: string } {
+  if (!body || typeof body !== 'object') {
+    throw new ApiClientError('token_invalid', 'err.generic', null);
+  }
+  const record = body as Record<string, unknown>;
+  if (typeof record.sub !== 'string' || record.sub === '' || typeof record.sid !== 'string' || record.sid === '') {
+    throw new ApiClientError('token_invalid', 'err.generic', null);
+  }
+  return { sub: record.sub, sid: record.sid };
 }
 
 function canonicalJson(value: unknown): string {
@@ -607,7 +927,7 @@ function startTimeout(ms: number): {
   const timer = setTimeout(() => {
     fired = true;
     controller.abort();
-    rejectPromise(new ApiClientError('timeout', 'common.error', null));
+    rejectPromise(new ApiClientError('timeout', 'err.generic', null));
   }, ms);
   return {
     signal: controller.signal,
@@ -616,7 +936,7 @@ function startTimeout(ms: number): {
     cancel() {
       clearTimeout(timer);
       if (!fired) {
-        rejectPromise(new ApiClientError('timeout', 'common.error', null));
+        rejectPromise(new ApiClientError('timeout', 'err.generic', null));
       }
     },
   };

@@ -1,3 +1,5 @@
+import { copyText } from '../copy/userFacing';
+
 export type MembershipRole = 'owner' | 'member' | 'viewer';
 
 export type PaymentSnapshot = {
@@ -8,12 +10,12 @@ export type PaymentSnapshot = {
   voidReason: string | null;
 };
 
-export const VOID_FORBIDDEN_MESSAGE = 'No tienes permiso para anular este pago';
+export const VOID_FORBIDDEN_MESSAGE = copyText('pay.void.forbidden');
 
-export const VOID_NOT_FOUND_MESSAGE = 'No encontramos este pago.';
+export const VOID_NOT_FOUND_MESSAGE = copyText('err.notFound');
 
-/** AC-PAY-21. Exact copy from UX spec v1.2 rev d. */
-export const VOID_ALREADY_VOIDED_MESSAGE = 'Este pago ya estaba anulado.';
+/** AC-PAY-21. Catalog key pay.void.alreadyVoided. */
+export const VOID_ALREADY_VOIDED_MESSAGE = copyText('pay.void.alreadyVoided');
 
 export type VoidPaymentRequest = {
   method: 'POST';
@@ -45,19 +47,32 @@ export type VoidMapResult = {
   message: string | null;
   /** True when the client should reload the payment, as on a second void. */
   refresh: boolean;
+  cta: string | null;
 };
 
-export function mapVoidResponse(payment: PaymentSnapshot, httpStatus: number): VoidMapResult {
+export function mapVoidResponse(
+  payment: PaymentSnapshot,
+  httpStatus: number,
+  code?: string,
+): VoidMapResult {
   if (httpStatus === 403) {
-    return { payment, message: VOID_FORBIDDEN_MESSAGE, refresh: false };
+    return { payment, message: copyText('pay.void.forbidden'), refresh: false, cta: null };
   }
   if (httpStatus === 404) {
-    return { payment, message: VOID_NOT_FOUND_MESSAGE, refresh: false };
+    return { payment, message: copyText('err.notFound'), refresh: false, cta: null };
   }
-  if (httpStatus === 409) {
-    return { payment, message: VOID_ALREADY_VOIDED_MESSAGE, refresh: true };
+  if (httpStatus === 409 && code === 'already_voided') {
+    return { payment, message: copyText('pay.void.alreadyVoided'), refresh: true, cta: null };
   }
-  return { payment, message: null, refresh: false };
+  if (httpStatus === 409 && code === 'payment_voided') {
+    return {
+      payment,
+      message: copyText('pay.void.noEdit'),
+      refresh: false,
+      cta: copyText('pay.void.noEdit.cta'),
+    };
+  }
+  return { payment, message: null, refresh: false, cta: null };
 }
 
 /**

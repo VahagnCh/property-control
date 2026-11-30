@@ -1,4 +1,5 @@
 import { TextInput, View } from 'react-native';
+import { COPY } from '../copy/userFacing';
 import {
   confirmOnRegistrar,
   serializeConfirmPayload,
@@ -31,7 +32,7 @@ export function OcrSuggestionReview({
   return (
     <View>
       <TextInput
-        accessibilityLabel="Monto"
+        accessibilityLabel={COPY['ocr.amount.label']}
         testID={`ocr-field-${field}`}
         value={form[field] ?? ''}
         onChangeText={(text) => {
@@ -39,7 +40,7 @@ export function OcrSuggestionReview({
         }}
       />
       <TextInput
-        accessibilityLabel="Nota"
+        accessibilityLabel={COPY['ocr.note.label']}
         testID={`ocr-field-${otherField}`}
         value={form[otherField] ?? ''}
         onChangeText={(text) => {

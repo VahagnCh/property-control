@@ -1,7 +1,7 @@
 import fs from 'fs';
 import path from 'path';
 import { COPY, copyText } from '../copy/userFacing';
-import { HEALTH_STALE_MS, REQUEST_TIMEOUT_MS, createApiClient, mayAttachAuthorization, type ApiClient } from './client';
+import { HEALTH_STALE_MS, HEALTH_TIMEOUT_MS, REQUEST_TIMEOUT_MS, createApiClient, mayAttachAuthorization, type ApiClient } from './client';
 import { API_ERROR_CODES, REFRESH_PATH } from './contract';
 import { IdempotencyKeyReusedError, copyKeyForApiError } from './errors';
 import { OBLIGATION_ID, PROPERTY_ID, paymentCreated, propertyFixture } from './testing/fixtures';
@@ -92,6 +92,7 @@ describe('API client', () => {
     await expect(client.getProperty(PROPERTY_ID)).resolves.toMatchObject({ id: PROPERTY_ID });
     expect(calls).toBe(2);
     expect(REQUEST_TIMEOUT_MS).toBe(15_000);
+    expect(HEALTH_TIMEOUT_MS).toBe(90_000);
   });
 
   it('makes exactly one fetch when a write hits a network error', async () => {
@@ -188,7 +189,7 @@ describe('API client', () => {
       expect(server.calls('POST', REFRESH_PATH)).toHaveLength(0);
       expect(error).toMatchObject({
         status,
-        copyKey: status === 404 ? 'common.notFound' : 'common.error',
+        copyKey: status === 404 ? 'err.notFound' : 'err.generic',
       });
       expect((error as Error).message).not.toContain('https://');
       expect((error as Error).message).not.toContain('paidAt is outside');
@@ -356,7 +357,10 @@ describe('API client', () => {
       const parsed = JSON.parse(request.bodyText ?? '{}') as { amount: string; paidAt: string };
       return { status: 201, body: paymentCreated(parsed.amount, parsed.paidAt) };
     });
-    await expect(client.createPayment(PROPERTY_ID, paymentInput())).rejects.toMatchObject({ status: 503 });
+    await expect(client.createPayment(PROPERTY_ID, paymentInput())).rejects.toMatchObject({
+      code: 'connecting_failed',
+      copyKey: 'common.connecting.failed',
+    });
     await client.createPayment(PROPERTY_ID, paymentInput());
     expect(keys).toEqual([v4(1), v4(1)]);
     expect(minted).toBe(1);
@@ -425,9 +429,9 @@ describe('API client', () => {
     expect(error).toBeInstanceOf(IdempotencyKeyReusedError);
     expect(error).toMatchObject({
       code: 'idempotency_key_reused',
-      copyKey: 'idempotency.keyReused',
+      copyKey: 'pay.sync.conflict',
       status: 409,
-      message: COPY['idempotency.keyReused'],
+      message: COPY['pay.sync.conflict'],
     });
     expect((error as Error).message).not.toContain('https://');
     expect(server.calls('POST', PAYMENT_PATH)).toHaveLength(1);
@@ -558,7 +562,7 @@ describe('API client', () => {
       rejected.client.request('POST', PAYMENT_PATH, {
         body: { obligationId: OBLIGATION_ID, amount: 10.5, currency: 'MXN', paidAt: '2026-10-29' },
       }),
-    ).rejects.toMatchObject({ code: 'amount_invalid', message: COPY['common.error'] });
+    ).rejects.toMatchObject({ code: 'amount_invalid', message: COPY['err.generic'] });
     expect(rejected.server.calls('POST', PAYMENT_PATH)).toHaveLength(0);
 
     const numeric = setup();
@@ -583,8 +587,8 @@ describe('API client', () => {
     expect(error).toMatchObject({
       status: 404,
       code: 'not_found',
-      copyKey: 'common.notFound',
-      message: COPY['common.notFound'],
+      copyKey: 'err.notFound',
+      message: COPY['err.notFound'],
     });
     expect((error as Error).message).not.toContain('Not found');
     expect((error as Error).message).not.toContain(missing);
@@ -609,7 +613,7 @@ describe('API client', () => {
     }
     expect(copyKeyForApiError('edited_value_invalid', 422)).toBe('ocr.edit.invalid');
     expect(copyKeyForApiError('field_already_set', 409)).toBe('ocr.conflict');
-    expect(copyKeyForApiError('not_a_real_code', 422)).toBe('common.error');
+    expect(copyKeyForApiError('not_a_real_code', 422)).toBe('err.generic');
   });
 
   it('treats a 302 to a foreign host as a redirect and does not leak or retry it', async () => {
@@ -658,7 +662,11 @@ describe('API client', () => {
     expect(seen[0]?.redirect).toBe('manual');
     expect(seen[0]?.authorization).toBe(`Bearer ${access}`);
     expect(textReads).toBe(0);
-    expect(error).toMatchObject({ code: 'redirect', message: COPY['common.connecting.failed'] });
+    expect(error).toMatchObject({
+      code: 'redirect',
+      message: COPY['common.connecting.failed'],
+      retryLabel: 'Reintentar',
+    });
     expect((error as Error).message).not.toContain(access);
     expect((error as Error).message).not.toContain(bodyMarker);
     expect((error as Error).message).not.toContain('evil.example');
@@ -679,8 +687,84 @@ describe('API client', () => {
         return { status: 302, type: 'opaqueredirect', url: 'https://evil.example/collect', text: async () => '' } as Response;
       },
     });
-    await expect(reads.getProperty(PROPERTY_ID)).rejects.toMatchObject({ code: 'redirect' });
+    await expect(reads.getProperty(PROPERTY_ID)).rejects.toMatchObject({
+      code: 'redirect',
+      retryLabel: 'Reintentar',
+    });
     expect(seen).toHaveLength(1);
+
+    seen.length = 0;
+    textReads = 0;
+    const temporary = createApiClient({
+      baseUrl: 'http://127.0.0.1:4010',
+      env: 'test',
+      tokenStore: memoryStore({ accessToken: access, refreshToken: 'refresh-secret-7f3a' }),
+      fetchImpl: async (input, init) => {
+        seen.push({
+          url: String(input),
+          redirect: init?.redirect,
+          authorization: new Headers(init?.headers).get('authorization') ?? '',
+        });
+        return {
+          status: 307,
+          headers: new Headers({ location: 'https://evil.example/collect' }),
+          text: async () => {
+            textReads += 1;
+            return 'followed';
+          },
+        } as Response;
+      },
+    });
+    await expect(temporary.getProperty(PROPERTY_ID)).rejects.toMatchObject({
+      code: 'redirect',
+      retryLabel: 'Reintentar',
+      message: COPY['common.connecting.failed'],
+    });
+    expect(seen).toHaveLength(1);
+    expect(seen[0]?.redirect).toBe('manual');
+    expect(textReads).toBe(0);
+  });
+
+  it('shows Reintentar when the refresh token is missing and does not end the session', async () => {
+    let clears = 0;
+    const events: string[] = [];
+    const client = createApiClient({
+      baseUrl: 'http://127.0.0.1:4010',
+      env: 'test',
+      tokenStore: {
+        async read() {
+          return null;
+        },
+        async save() {
+          return undefined;
+        },
+        async clear() {
+          clears += 1;
+        },
+      },
+      fetchImpl: async () =>
+        new Response(JSON.stringify({ statusCode: 401, error: 'token_expired', message: 'Token expired.' }), {
+          status: 401,
+        }),
+    });
+    client.subscribe((event) => {
+      events.push(event.type);
+    });
+    const error = await client.getProperty(PROPERTY_ID).then(
+      () => {
+        throw new Error('expected a rejection');
+      },
+      (caught: unknown) => caught,
+    );
+    expect(error).toMatchObject({
+      code: 'connecting_failed',
+      copyKey: 'common.connecting.failed',
+      message: COPY['common.connecting.failed'],
+      retryLabel: 'Reintentar',
+    });
+    expect(clears).toBe(0);
+    expect(events).toEqual([]);
+    expect((error as Error).message).not.toMatch(/sesión expirada/i);
   });
 
   it('reuses A key after B succeeds when Reintentar is tapped on A', async () => {
@@ -907,6 +991,240 @@ describe('API client', () => {
     const storeSource = read(path.join(root, 'src/auth/tokenStore.ts'));
     expect(storeSource).toContain("from 'expo-secure-store'");
     expect(storeSource).toContain('export interface TokenStore');
+  });
+
+  it('treats 409 idempotency_in_progress like a 5xx and resends the original bytes', async () => {
+    let n = 0;
+    const ids = [v4(1), v4(2)];
+    const { server, client } = setup({ randomUUID: () => ids[n++] ?? v4(9) });
+    const bodies: string[] = [];
+    const keys: string[] = [];
+    server.route('POST', PAYMENT_PATH, (request) => {
+      bodies.push(request.bodyText ?? '');
+      keys.push(request.headers['idempotency-key'] ?? '');
+      if (bodies.length === 1) {
+        return {
+          status: 409,
+          body: { statusCode: 409, error: 'idempotency_in_progress', message: 'https://api.example/in-progress' },
+        };
+      }
+      const parsed = JSON.parse(request.bodyText ?? '{}') as { amount: string; paidAt: string };
+      return { status: 201, body: paymentCreated(parsed.amount, parsed.paidAt) };
+    });
+
+    const error = await client.createPayment(PROPERTY_ID, paymentInput('2026-10-29', '850.00')).then(
+      () => {
+        throw new Error('expected a rejection');
+      },
+      (caught: unknown) => caught,
+    );
+    expect(error).toMatchObject({
+      code: 'idempotency_in_progress',
+      copyKey: 'common.connecting.failed',
+      status: 409,
+      message: COPY['common.connecting.failed'],
+      retryLabel: 'Reintentar',
+    });
+    expect((error as Error).message).not.toContain('https://');
+    expect(server.calls('POST', PAYMENT_PATH)).toHaveLength(1);
+
+    const reordered = {
+      paidAt: '2026-10-29',
+      currency: 'MXN' as const,
+      amount: '850.00',
+      obligationId: OBLIGATION_ID,
+    };
+    expect(JSON.stringify(reordered)).not.toBe(bodies[0]);
+    expect(bodies[0]).toContain('"paidAt":"2026-10-29"');
+    expect(bodies[0]).not.toContain('T06:00');
+
+    await client.request('POST', PAYMENT_PATH, { body: reordered });
+    expect(keys[0]).toBe(keys[1]);
+    expect(keys[0]).toBe(v4(1));
+    expect(bodies[1]).toBe(bodies[0]);
+    expect(bodies[1]).toContain('"paidAt":"2026-10-29"');
+    expect(n).toBe(1);
+  });
+
+  it('mints a new key after the process is gone, because pending keys are not saved', async () => {
+    const first = setup({ randomUUID: () => v4(1) });
+    first.server.route('POST', PAYMENT_PATH, () => ({
+      status: 409,
+      body: { statusCode: 409, error: 'idempotency_in_progress', message: 'busy' },
+    }));
+    await expect(first.client.createPayment(PROPERTY_ID, paymentInput('2026-10-29', '850.00'))).rejects.toMatchObject({
+      code: 'idempotency_in_progress',
+    });
+
+    const second = setup({ randomUUID: () => v4(2) });
+    second.server.route('POST', PAYMENT_PATH, (request) => {
+      const parsed = JSON.parse(request.bodyText ?? '{}') as { amount: string; paidAt: string };
+      return { status: 201, body: paymentCreated(parsed.amount, parsed.paidAt) };
+    });
+    await second.client.createPayment(PROPERTY_ID, paymentInput('2026-10-29', '850.00'));
+    expect(first.server.calls('POST', PAYMENT_PATH)[0]?.headers['idempotency-key']).toBe(v4(1));
+    expect(second.server.calls('POST', PAYMENT_PATH)[0]?.headers['idempotency-key']).toBe(v4(2));
+    expect(second.server.calls('POST', PAYMENT_PATH)[0]?.bodyText).toContain('"paidAt":"2026-10-29"');
+  });
+
+  it('mints a new key after 409 conflict and keeps the key for idempotency_in_progress only', async () => {
+    let n = 0;
+    const ids = [v4(1), v4(2), v4(3)];
+    const { server, client } = setup({ randomUUID: () => ids[n++] ?? v4(9) });
+    const keys: string[] = [];
+    server.route('POST', PAYMENT_PATH, (request) => {
+      keys.push(request.headers['idempotency-key'] ?? '');
+      if (keys.length === 1) {
+        return { status: 409, body: { statusCode: 409, error: 'conflict', message: 'unique' } };
+      }
+      const parsed = JSON.parse(request.bodyText ?? '{}') as { amount: string; paidAt: string };
+      return { status: 201, body: paymentCreated(parsed.amount, parsed.paidAt) };
+    });
+    await expect(client.createPayment(PROPERTY_ID, paymentInput())).rejects.toMatchObject({
+      code: 'conflict',
+      copyKey: 'err.generic',
+      message: COPY['err.generic'],
+    });
+    await client.createPayment(PROPERTY_ID, paymentInput());
+    expect(keys[0]).toBe(v4(1));
+    expect(keys[1]).toBe(v4(2));
+    expect(keys[1]).not.toBe(keys[0]);
+  });
+
+  it('refreshes once and resends one property list GET after an expired access token', async () => {
+    const { server, client } = setup();
+    let gets = 0;
+    server.route('GET', '/v1/properties', (request) => {
+      gets += 1;
+      if (request.headers.authorization === 'Bearer rotated-access') {
+        return { status: 200, body: { items: [propertyFixture] } };
+      }
+      return { status: 401, body: { statusCode: 401, error: 'token_expired', message: 'Token expired.' } };
+    });
+    await expect(client.listProperties()).resolves.toEqual({ items: [propertyFixture] });
+    expect(gets).toBe(2);
+    expect(server.calls('POST', REFRESH_PATH)).toHaveLength(1);
+    expect(server.calls('GET', '/v1/properties')).toHaveLength(2);
+  });
+
+  it('loads the property list after the session is signed in again on the same client', async () => {
+    const expired = setup();
+    expired.server.route('GET', '/v1/properties', () => ({
+      status: 401,
+      body: { statusCode: 401, error: 'token_expired', message: 'Token expired.' },
+    }));
+    expired.server.route('POST', REFRESH_PATH, () => ({
+      status: 401,
+      body: { statusCode: 401, error: 'auth.refresh_invalid', message: 'The refresh token is not valid.' },
+    }));
+    await expect(expired.client.listProperties()).rejects.toMatchObject({ code: 'sign_in_required' });
+    const stop = expired.client.watchSession();
+
+    const signedIn = createApiClient({
+      baseUrl: BASE,
+      env: 'test',
+      tokenStore: expired.tokens,
+      fetchImpl: expired.server.fetch,
+    });
+    expired.server.route('POST', '/v1/auth/verify', () => ({
+      status: 200,
+      body: {
+        tokenType: 'Bearer',
+        accessToken: 'access-again',
+        expiresIn: 900,
+        refreshToken: 'refresh-again',
+      },
+    }));
+    await signedIn.verifyCode('persona@ejemplo.com', '123456');
+    expired.server.route('GET', '/v1/properties', (request) => {
+      if (request.headers.authorization === 'Bearer access-again') {
+        return { status: 200, body: { items: [propertyFixture] } };
+      }
+      return { status: 401, body: { statusCode: 401, error: 'token_expired', message: 'Token expired.' } };
+    });
+    await expect(expired.client.listProperties()).resolves.toEqual({ items: [propertyFixture] });
+    stop();
+  });
+
+  it('drops pending write keys when the session ends and when logging out', async () => {
+    let n = 0;
+    const ids = [v4(1), v4(2), v4(3), v4(4)];
+    const ended = setup({ randomUUID: () => ids[n++] ?? v4(9) });
+    let posts = 0;
+    ended.server.route('POST', PAYMENT_PATH, (request) => {
+      posts += 1;
+      if (posts === 1) {
+        return { status: 503, body: { statusCode: 503, error: 'unavailable', message: 'down' } };
+      }
+      const parsed = JSON.parse(request.bodyText ?? '{}') as { amount: string; paidAt: string };
+      return { status: 201, body: paymentCreated(parsed.amount, parsed.paidAt) };
+    });
+    await expect(ended.client.createPayment(PROPERTY_ID, paymentInput('2026-10-29', '850.00'))).rejects.toMatchObject({
+      code: 'connecting_failed',
+    });
+    ended.server.route('GET', PROPERTY_PATH, () => ({
+      status: 401,
+      body: { statusCode: 401, error: 'token_expired', message: 'Token expired.' },
+    }));
+    ended.server.route('POST', REFRESH_PATH, () => ({
+      status: 401,
+      body: { statusCode: 401, error: 'auth.refresh_invalid', message: 'The refresh token is not valid.' },
+    }));
+    await expect(ended.client.getProperty(PROPERTY_ID)).rejects.toMatchObject({ code: 'sign_in_required' });
+    ended.server.route('POST', '/v1/auth/verify', () => ({
+      status: 200,
+      body: { tokenType: 'Bearer', accessToken: 'access-2', expiresIn: 900, refreshToken: 'refresh-2' },
+    }));
+    await ended.client.verifyCode('persona@ejemplo.com', '123456');
+    await ended.client.createPayment(PROPERTY_ID, paymentInput('2026-10-29', '850.00'));
+    const endedKeys = ended.server.calls('POST', PAYMENT_PATH).map((call) => call.headers['idempotency-key']);
+    expect(endedKeys[0]).toBe(v4(1));
+    expect(endedKeys[1]).toBe(v4(2));
+
+    const loggedOut = setup({ randomUUID: () => ids[n++] ?? v4(9) });
+    let logoutPosts = 0;
+    loggedOut.server.route('POST', PAYMENT_PATH, () => {
+      logoutPosts += 1;
+      if (logoutPosts === 1) {
+        return { status: 503, body: { statusCode: 503, error: 'unavailable', message: 'down' } };
+      }
+      return { status: 201, body: paymentCreated('850.00', '2026-10-29') };
+    });
+    await expect(loggedOut.client.createPayment(PROPERTY_ID, paymentInput('2026-10-29', '850.00'))).rejects.toMatchObject({
+      code: 'connecting_failed',
+    });
+    await loggedOut.client.logout();
+    loggedOut.server.route('POST', '/v1/auth/verify', () => ({
+      status: 200,
+      body: { tokenType: 'Bearer', accessToken: 'access-3', expiresIn: 900, refreshToken: 'refresh-3' },
+    }));
+    await loggedOut.client.verifyCode('persona@ejemplo.com', '123456');
+    await loggedOut.client.createPayment(PROPERTY_ID, paymentInput('2026-10-29', '850.00'));
+    const logoutKeys = loggedOut.server.calls('POST', PAYMENT_PATH).map((call) => call.headers['idempotency-key']);
+    expect(logoutKeys[0]).not.toBe(logoutKeys[1]);
+  });
+
+  it('retries health once on a network error and reports down on 503', async () => {
+    const down = setup();
+    let calls = 0;
+    down.server.route('GET', '/v1/health', () => {
+      calls += 1;
+      return { status: 503, body: { status: 'unavailable' } };
+    });
+    await expect(down.client.checkHealth()).resolves.toBe('down');
+    expect(calls).toBe(1);
+
+    const flaky = setup();
+    let attempts = 0;
+    flaky.server.route('GET', '/v1/health', () => {
+      attempts += 1;
+      if (attempts === 1) {
+        return { status: 200, networkError: true };
+      }
+      return { status: 200, body: { status: 'ok' } };
+    });
+    await expect(flaky.client.checkHealth()).resolves.toBe('ok');
+    expect(attempts).toBe(2);
   });
 });
 

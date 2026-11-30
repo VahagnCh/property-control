@@ -8,6 +8,23 @@ Jest starts with `TZ=America/Mexico_City` (`scripts/jest-mexico-city.js`), so th
 
 TS-D7 is not a mobile row. This client does not claim it.
 
+## Property screens and held writes
+
+| Case | Status | Test |
+| :---- | :---- | :---- |
+| Sign-in gate. No tab requests property data without a session. A SecureStore read error is `common.connecting.failed` with Reintentar and does not sign out | Covered now | `src/properties/properties.test.tsx`, `src/session/unavailable.test.tsx` |
+| Property and obligation list, empty, loading, and error. Detail shows Casa and CFE $850 only as the demo row | Covered now | `src/properties/properties.test.tsx` |
+| Empty, loading, and error on all five tabs | Covered now | `src/components/ScreenState.test.tsx` |
+| 409 `idempotency_in_progress` on a payment write and on `POST /v1/auth/code`. Same key, byte-identical body, `common.connecting.failed`, Reintentar. No new string, no failure toast, no form reset. Writes do not auto-retry. GETs still auto-retry once | Covered now | `src/api/client.test.ts`, `src/api/authClient.test.ts`, `src/screens/emailSignIn.test.tsx`, `src/properties/properties.test.tsx` |
+| N7. The resent body keeps the original `paidAt` string. Pending keys are memory-only and are lost if the app is killed | Covered now | `src/api/client.test.ts` |
+| 409 `payment_voided` → `pay.void.noEdit` and Ver pago. 409 `already_voided` → `pay.void.alreadyVoided`, refresh, Anulado. Editar and Anular pago stay hidden when the payment status is voided. 403 writes use `err.forbidden`; void uses `pay.void.forbidden`. Every non-OCR 404 uses `err.notFound` and Ir a Inicio. OCR 404 uses `common.unavailable`. `idempotency_key_reused` uses `pay.sync.conflict` | Covered now | `src/payments/paymentWriteError.test.tsx`, `src/properties/properties.test.tsx` |
+| Launch and background-return health. Copy at 3s, 8s, and 90s. A return after 10 minutes checks again. A shorter absence does not | Covered now | `src/health/healthWatch.test.tsx` |
+| Expired session: one refresh, then one resend of the property list | Covered now | `src/properties/properties.test.tsx`, `src/api/client.test.ts` |
+| Long Spanish text with accents, 320×568 at font scale 2, and dates at 23:59, 00:00, and 00:01 in America/Mexico_City | Covered now | `src/properties/properties.test.tsx`, `src/navigation/tabs.test.tsx`, `src/screens/longCopy.test.tsx` |
+| Offline and slow property list | Covered now | `src/properties/properties.test.tsx` |
+
+`consent_required` is still the generic error. That flow is pending. Real-phone checks, denied camera or file permission, backgrounding during upload, and retry mid-upload stay pending for the record-payment work. See the rows below.
+
 ## Shell and task-3 cases
 
 | Case | Status | Test |
@@ -21,12 +38,14 @@ TS-D7 is not a mobile row. This client does not claim it.
 | “Vence hoy” / “Vence mañana” at 23:59, 00:00, and 00:01 in America/Mexico_City, and for a non-default property zone. Jest is pinned to America/Mexico_City | Covered now | `src/dates/dueLabel.test.ts` |
 | Idempotency key reused on retry, including a second tap while a submit is in flight | Covered now | `src/outbox/idempotency.test.ts` |
 | Unreachable write | Covered now | Payments are online-only. A write that cannot reach the API uses `common.connecting.failed` and Reintentar, and it is not sent again until that tap. The same body keeps the idempotency key. | `src/api/client.test.ts` |
+| 302 and 307 are not followed | Jest covered. On-device pending | `src/api/client.test.ts` sends `redirect: 'manual'`, does not read the redirect body, and shows Reintentar for both 302 and 307. On a device, confirm a 302 and a 307 from the API origin are not followed and the Authorization header is not sent to the other host. |
 | Retry mid-upload | Pending feature | When evidence upload lands, add `src/evidence/uploadRetry.test.ts`: fail the PUT after the first chunk, retry, and assert the same idempotency key and the same evidence id. Exactly one evidence row. `beginIdempotentWrite` is the key helper to call. |
-| Expired session with refresh | Covered now for the client. The sign-in screen is not built | `src/api/client.test.ts` and `src/api/trust.test.ts`. Concurrent 401s share one refresh and retry the read once. A network error retries that refresh once with the same refresh token. A failed refresh clears SecureStore, emits `sign-in-required` once, and does not call refresh again. |
+| Expired session with refresh | Covered now | `src/api/client.test.ts`, `src/api/trust.test.ts`, and `src/screens/emailSignIn.test.tsx`. Concurrent 401s share one refresh and resend the original request once. A network error retries that refresh once with the same refresh token. A failed refresh clears SecureStore, emits `sign-in-required` once, and shows the email sign-in screen. A SecureStore read error does not. |
 | Denied camera or file permission | Pending feature | When the evidence picker lands, add `src/evidence/permissions.test.ts`: a denied camera result and a denied file result each show Spanish copy, do not open a picker result as a comprobante, and do not block saving the payment without one. |
 | Backgrounding during upload | Pending feature | When evidence upload lands, add `src/evidence/backgroundUpload.test.ts`: `AppState` `background` mid-PUT resolves to one evidence row, reusing the key from `beginIdempotentWrite`. A second foreground resume must not create another row. |
 | Wrong-account invite (decided 20 Oct: 404, same code as an unknown token, and that check runs before 410 and 409) | Covered now | `src/invites/inviteErrors.test.ts`. A known token on the wrong account is `reason: 'wrong_account'`, status 404, including when the token is also used, revoked, superseded, expired, or the person is already a member. Every 404 on accept, unknown token or wrong account, uses `invite.unavailable`: “Esta invitación no está disponible. Pide a quien te invitó que te envíe una nueva.” A 410 uses `invite.expired`: “Esta invitación ya no se puede usar. Pide una nueva.” A defensive 403 on accept uses `invite.unavailable`. A non-owner invite action stays 403 with its own message. |
-| Auth tokens in expo-secure-store | Covered now | `src/auth/tokenStore.test.ts`. `saveAuthTokens` / `readAuthTokens` / `clearAuthTokens` call `expo-secure-store` only (Keychain on iOS, Keystore on Android), with `WHEN_UNLOCKED_THIS_DEVICE_ONLY` and no biometric prompt. No mobile source imports AsyncStorage. `readSession` still returns false until a session subscription lands. No `EXPO_PUBLIC_*` value is in the app sources or `app.json`. |
+| Auth tokens in expo-secure-store | Covered now | `src/auth/tokenStore.test.ts`. `saveAuthTokens` / `readAuthTokens` / `clearAuthTokens` call `expo-secure-store` only (Keychain on iOS, Keystore on Android), with `WHEN_UNLOCKED_THIS_DEVICE_ONLY` and no biometric prompt. No mobile source imports AsyncStorage. A read failure throws `TokenStoreUnavailableError` and does not sign the user out. `useHasSession` subscribes to the in-memory flag. No `EXPO_PUBLIC_*` value is in the app sources or `app.json`. |
+| Email-code sign-in | Covered now in Jest | `src/api/authClient.test.ts`, `src/screens/emailSignIn.test.tsx`, `src/auth/codeExpiry.test.ts`, `src/session/loadSession.test.ts`, `src/session/unavailable.test.tsx`. Code request 202/400/429 Retry-After/503. Verify stores one SecureStore item. `auth.code_invalid` does not refresh. Reintentar reuses the idempotency key; a changed email or Reenviar mints a new one. A write network error is one POST. Logout clears the item. Web hides the form. A store read error shows `common.connecting.failed` and Reintentar, not sign-in. Code expiry is the device-zone es-MX 12-hour time for a send at 23:55, 23:59, and 00:01 America/Mexico_City. The line is visible at 23:59 and hidden at 00:01, with Reenviar still enabled and no error until a 401. |
 
 ## Record-payment helpers
 

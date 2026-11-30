@@ -43,6 +43,10 @@ export const API_ERROR_CODES = [
   'idempotency_key_invalid',
   'idempotency_key_mismatch',
   'idempotency_key_reused',
+  'idempotency_in_progress',
+  'payment_voided',
+  'already_voided',
+  'conflict',
   'consent_required',
   'viewer',
   'rate_limited',
@@ -56,6 +60,7 @@ export const API_ERROR_CODES = [
   'amount_invalid',
   'auth.email_invalid',
   'auth.code_invalid',
+  'auth.rate_limited',
   'auth.refresh_invalid',
   'auth.refresh_reused',
   'auth.unavailable',
@@ -70,11 +75,25 @@ export const IDEMPOTENCY_KEY =
 export const HEALTH_PATH = '/v1/health';
 
 /**
- * `POST /v1/auth/refresh` as documented for email-code sessions.
- * The request body is `{ refreshToken }`. The response includes
- * `accessToken` and `refreshToken`. Login screens are not in this client yet.
+ * Email-code session routes from docs/API.md.
+ * `POST /v1/auth/code` accepts an optional Idempotency-Key.
+ * `POST /v1/auth/verify` does not. A 401 `auth.code_invalid` is not a refresh.
  */
+export const AUTH_CODE_PATH = '/v1/auth/code';
+export const AUTH_VERIFY_PATH = '/v1/auth/verify';
+export const AUTH_LOGOUT_PATH = '/v1/auth/logout';
+export const AUTH_SESSION_PATH = '/v1/auth/session';
 export const REFRESH_PATH = '/v1/auth/refresh';
+
+/** Documented resend cooldown. A 202 does not include Retry-After. */
+export const AUTH_RESEND_COOLDOWN_SECONDS = 60;
+
+/** A login code is valid for 10 minutes from the accepted request. */
+export const AUTH_CODE_TTL_MS = 10 * 60 * 1000;
+
+export const AUTH_ACCESS_EXPIRES_IN = 900;
+
+export const AUTH_CODE_ACCEPTED_MESSAGE = 'Si el correo es válido, te enviamos un código.';
 
 export type HealthBody = { status: 'ok' } | { status: 'unavailable' };
 
@@ -105,6 +124,80 @@ export type PropertyResponse = {
   updatedAt: string;
 };
 
+/** Create and patch body from docs/API.md. Omitted timezone defaults on the server. */
+export type PropertyWriteBody = {
+  name: string;
+  propertyType?: PropertyType;
+  occupancyStatus?: OccupancyStatus;
+  addressLine?: string;
+  city?: string;
+  state?: string;
+  country?: string;
+  postalCode?: string;
+  timezone?: string;
+};
+
+export type PropertyListResponse = {
+  items: PropertyResponse[];
+};
+
+export type ObligationCategory =
+  | 'predial'
+  | 'water'
+  | 'electricity'
+  | 'gas'
+  | 'internet'
+  | 'mantenimiento'
+  | 'mortgage'
+  | 'insurance'
+  | 'security'
+  | 'other';
+
+export type ObligationRecurrence =
+  | 'monthly'
+  | 'bimonthly'
+  | 'quarterly'
+  | 'semiannual'
+  | 'annual'
+  | 'custom'
+  | 'irregular';
+
+/** Obligation create body from docs/API.md. expectedAmount is a decimal peso string. */
+export type ObligationWriteBody = {
+  category: ObligationCategory;
+  title: string;
+  providerName?: string;
+  recurrence?: ObligationRecurrence;
+  dueDay?: number;
+  scheduleAnchor?: string;
+  nextDueDate?: string;
+  expectedAmount?: string;
+  reminderOffsets?: number[];
+  preferredMethod?: string;
+  notes?: string;
+  isActive?: boolean;
+};
+
+export type ObligationResponse = {
+  id: string;
+  category: ObligationCategory;
+  title: string;
+  providerName?: string | null;
+  recurrence?: ObligationRecurrence | null;
+  dueDay?: number | null;
+  scheduleAnchor?: string | null;
+  nextDueDate?: string | null;
+  expectedAmount?: string | null;
+  reminderOffsets?: number[] | null;
+  preferredMethod?: string | null;
+  notes?: string | null;
+  isActive?: boolean;
+};
+
+export type ObligationListResponse = {
+  items: ObligationResponse[];
+};
+
 export type RefreshRequestBody = {
   refreshToken: string;
 };
@@ -112,6 +205,27 @@ export type RefreshRequestBody = {
 export type RefreshResponseBody = {
   accessToken: string;
   refreshToken: string;
+};
+
+export type AuthCodeRequestBody = {
+  email: string;
+};
+
+export type AuthVerifyRequestBody = {
+  email: string;
+  code: string;
+};
+
+export type AuthTokenResponseBody = {
+  tokenType: 'Bearer';
+  accessToken: string;
+  expiresIn: 900;
+  refreshToken: string;
+};
+
+export type AuthSessionBody = {
+  sub: string;
+  sid: string;
 };
 
 /** Decimal peso string plus MXN. Never a JSON number. */
