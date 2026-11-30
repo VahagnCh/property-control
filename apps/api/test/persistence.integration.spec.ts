@@ -683,7 +683,7 @@ describe.skipIf(!enabled)('persistence against Postgres', () => {
     const fixture = await createFixture(prisma);
     const version = `aviso-${randomUUID()}`;
     try {
-      await prisma.avisoVersion.create({
+      await owner.avisoVersion.create({
         data: {
           version,
           url: 'https://example.com/aviso',
@@ -791,12 +791,50 @@ describe.skipIf(!enabled)('persistence against Postgres', () => {
         });
         throw new Error('expected an idempotency mismatch');
       } catch (error) {
-        expect(error).toBeInstanceOf(UnprocessableEntityException);
-        expect((error as UnprocessableEntityException).getResponse()).toMatchObject({
-          statusCode: 422,
-          error: 'idempotency_key_mismatch',
+        expect(error).toBeInstanceOf(ConflictException);
+        expect((error as ConflictException).getResponse()).toMatchObject({
+          statusCode: 409,
+          error: 'idempotency_key_reused',
         });
       }
+    } finally {
+      await deleteFixture(prisma, fixture);
+    }
+  });
+
+  it('keeps an unfinished idempotency row in progress until it expires', async () => {
+    const fixture = await createFixture(prisma);
+    try {
+      const keys = new PrismaIdempotencyKeys(prisma);
+      const start = new Date('2026-10-21T12:00:00.000Z');
+      const key = randomUUID();
+      const input = {
+        userId: fixture.userId,
+        key,
+        method: 'POST',
+        route: 'POST /v1/properties',
+        requestHash: 'hash-a',
+        now: start,
+        expiresAt: new Date(start.getTime() + 60_000),
+      };
+      expect((await keys.reserve(input)).outcome).toBe('reserved');
+      expect((await keys.reserve({ ...input, now: new Date(start.getTime() + 31_000) })).outcome).toBe('in_progress');
+      const afterExpiry = new Date(start.getTime() + 60_001);
+      const taken = await keys.reserve({
+        ...input,
+        now: afterExpiry,
+        expiresAt: new Date(afterExpiry.getTime() + 60_000),
+      });
+      expect(taken.outcome).toBe('reserved');
+      if (taken.outcome === 'reserved') {
+        await keys.complete(taken.id, 201, { id: 'casa' });
+      }
+      const replay = await keys.reserve({
+        ...input,
+        now: afterExpiry,
+        expiresAt: new Date(afterExpiry.getTime() + 60_000),
+      });
+      expect(replay).toMatchObject({ outcome: 'replay', responseStatus: 201, responseBody: { id: 'casa' } });
     } finally {
       await deleteFixture(prisma, fixture);
     }
@@ -850,8 +888,8 @@ describe.skipIf(!enabled)('persistence against Postgres', () => {
       AVISO_URL: 'https://example.com/aviso',
     };
     await purgeAppendOnly({ avisoVersion: 'seed-v1' });
-    await seedDatabase(prisma, env);
-    await seedDatabase(prisma, env);
+    await seedDatabase(owner, env);
+    await seedDatabase(owner, env);
     const obligation = await prisma.obligation.findUnique({ where: { id: DEMO_OBLIGATION_ID } });
     expect(obligation?.title).toBe('CFE');
     expect(obligation?.expectedAmount).toBe(85000n);
@@ -968,13 +1006,18 @@ describe.skipIf(!enabled)('persistence against Postgres', () => {
       prisma.avisoVersion.create({
         data: { version, url: 'https://example.com/aviso', text: '', textSha256: textSha256('') },
       }),
-    ).rejects.toThrow(/aviso_versions_text_not_empty/);
+    ).rejects.toThrow(/permission denied/i);
     await expect(
-      prisma.avisoVersion.create({
+      owner.avisoVersion.create({
+        data: { version, url: 'https://example.com/aviso', text: '', textSha256: textSha256('') },
+      }),
+    ).rejects.toThrow(/aviso_versions_text_not_blank/);
+    await expect(
+      owner.avisoVersion.create({
         data: { version, url: 'https://example.com/aviso', text, textSha256: 'a'.repeat(64) },
       }),
     ).rejects.toThrow(/aviso_versions_text_sha256_matches/);
-    await prisma.avisoVersion.create({
+    await owner.avisoVersion.create({
       data: { version, url: 'https://example.com/aviso', text, textSha256: textSha256(text) },
     });
     const stored = await prisma.avisoVersion.findUnique({ where: { version } });
@@ -1074,7 +1117,7 @@ describe.skipIf(!enabled)('persistence against Postgres', () => {
     const fixture = await createFixture(prisma);
     const version = `aviso-${randomUUID()}`;
     try {
-      await prisma.avisoVersion.create({
+      await owner.avisoVersion.create({
         data: { version, url: 'https://example.com/aviso', text: 'Texto.', textSha256: textSha256('Texto.') },
       });
       await prisma.consent.create({
@@ -1134,7 +1177,7 @@ describe.skipIf(!enabled)('persistence against Postgres', () => {
     const version = `aviso-${randomUUID()}`;
     const email = 'Invitee@Example.com';
     try {
-      await prisma.avisoVersion.create({
+      await owner.avisoVersion.create({
         data: { version, url: 'https://example.com/old', text: 'old text', textSha256: textSha256('old text') },
       });
       await expect(
